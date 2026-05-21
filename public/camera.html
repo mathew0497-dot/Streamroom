@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>StreamRoom Widget</title>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+
+    /*
+      El cuerpo es el tamaño del Browser Source en OBS.
+      overflow: visible → el scale puede salir de los bordes (OBS lo renderiza igual).
+      transform-origin: bottom center → crece hacia arriba.
+    */
+    html, body {
+      width: 100%; height: 100%;
+      background: transparent;
+      overflow: visible;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    }
+
+    #wrap {
+      width: 100%; height: 100%;
+      position: relative;
+      border-radius: 14px;
+      overflow: hidden;
+      transform-origin: bottom center;
+      /* transition inyectada desde JS */
+      border: 2px solid transparent;
+      transition: border-color .3s;
+    }
+    #wrap.speaking { border-color: #22c55e; }
+
+    /* El iframe de VDO.Ninja ocupa todo el espacio */
+    #vdo-frame {
+      position: absolute; inset: 0;
+      width: 100%; height: 100%;
+      border: none; background: #0d0d16;
+    }
+
+    /* Placeholder mientras VDO.Ninja no tiene stream */
+    #placeholder {
+      position: absolute; inset: 0;
+      background: #0d0d16;
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+      gap: .6rem; color: #2a2a4a;
+      pointer-events: none;
+    }
+    #placeholder .icon { font-size: 2.5rem; }
+    #placeholder .txt  { font-size: .8rem; }
+    .dot {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: #2a2a4a; display: inline-block; margin: 0 3px;
+      animation: blink 1.4s ease infinite;
+    }
+    .dot:nth-child(2) { animation-delay: .2s; }
+    .dot:nth-child(3) { animation-delay: .4s; }
+    @keyframes blink { 0%,80%,100%{opacity:.15} 40%{opacity:1} }
+
+    /* Badge con el nombre */
+    #badge {
+      position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%);
+      background: rgba(0,0,0,.72); backdrop-filter: blur(6px);
+      color: #fff; padding: .3rem 1.1rem; border-radius: 30px;
+      font-size: 1rem; font-weight: 700; white-space: nowrap;
+      pointer-events: none; letter-spacing: .2px;
+      transition: background .3s, opacity .3s;
+      opacity: 0;
+    }
+    #badge.show { opacity: 1; }
+    #wrap.speaking #badge { background: rgba(22,163,74,.88); }
+
+    /* Glow ring */
+    #glow {
+      position: absolute; inset: 0; border-radius: 12px;
+      pointer-events: none; transition: box-shadow .3s;
+    }
+    #wrap.speaking #glow {
+      box-shadow:
+        inset 0 0 0 3px rgba(34,197,94,.9),
+        0 0 40px rgba(34,197,94,.3);
+      animation: gpulse 1.5s ease-in-out infinite;
+    }
+    @keyframes gpulse {
+      0%,100% { box-shadow: inset 0 0 0 3px rgba(34,197,94,.9), 0 0 40px rgba(34,197,94,.3); }
+      50%      { box-shadow: inset 0 0 0 3px rgba(74,222,128,.5), 0 0 60px rgba(74,222,128,.12); }
+    }
+  </style>
+</head>
+<body>
+<div id="wrap">
+  <!-- VDO.Ninja iframe — src inyectada por JS -->
+  <iframe id="vdo-frame"
+    allow="camera;microphone;autoplay;fullscreen;display-capture"
+    allowfullscreen></iframe>
+
+  <div id="placeholder">
+    <span class="icon">📡</span>
+    <div><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+    <span class="txt">Esperando cámara…</span>
+  </div>
+
+  <div id="glow"></div>
+  <div id="badge"></div>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+  // ── Parámetros de la URL ─────────────────────────────────────
+  //
+  //  ?r=ROOMID           sala (obligatorio)
+  //  ?u=USERID           userId del participante a mostrar (obligatorio)
+  //  ?grow=25            % de crecimiento al hablar (default 25)
+  //  ?speed=380          velocidad de la animación en ms (default 380)
+  //  ?name=false         oculta el badge con el nombre
+  //  ?audio=false        silencia el audio del widget (si OBS lo captura aparte)
+  //
+  const p         = new URLSearchParams(location.search);
+  const ROOM_ID   = p.get('r');
+  const TARGET_ID = p.get('u');
+  const GROW      = parseFloat(p.get('grow')  ?? '25');
+  const SPEED     = parseFloat(p.get('speed') ?? '380');
+  const SHOW_NAME = p.get('name')  !== 'false';
+  const MUTE      = p.get('audio') === 'false';
+
+  if (!ROOM_ID || !TARGET_ID) {
+    document.body.innerHTML =
+      '<p style="color:#f55;padding:1rem;font-family:monospace">Faltan ?r=SALA&u=USERID</p>';
+  }
+
+  // Aplicar transición con la velocidad elegida
+  const wrap = document.getElementById('wrap');
+  wrap.style.transition =
+    `transform ${SPEED}ms cubic-bezier(0.34,1.4,0.64,1), border-color .3s`;
+
+  // Función determinista igual que en room.html
+  function makeStreamId(roomId, userId) {
+    return (roomId + userId).toLowerCase().replace(/[^a-z0-9]/g,'').substring(0,28);
+  }
+  const STREAM_ID = makeStreamId(ROOM_ID, TARGET_ID);
+
+  // Construir URL de VDO.Ninja (view mode = solo recibe, sin UI)
+  const vdoParams = new URLSearchParams({
+    view        : STREAM_ID,
+    cleanoutput : '',      // quita UI de VDO.Ninja
+    nocontrols  : '',
+    transparent : '',
+    autoplay    : '',
+    ...(MUTE ? { muted: '' } : {})
+  });
+  // VDO.Ninja usa params sin valor (flags), limpiar los '='
+  const vdoUrl = 'https://vdo.ninja/?' +
+    vdoParams.toString().replace(/=(?=&|$)/g,'');
+
+  document.getElementById('vdo-frame').src = vdoUrl;
+
+  // ── UI ───────────────────────────────────────────────────────
+  function setName(name) {
+    if (!SHOW_NAME || !name) return;
+    const badge = document.getElementById('badge');
+    badge.textContent = name;
+    badge.classList.add('show');
+  }
+
+  function setSpeaking(on) {
+    wrap.classList.toggle('speaking', on);
+    wrap.style.transform = `scale(${on ? 1 + GROW/100 : 1})`;
+    // Ocultar placeholder cuando el stream llega (heurística por speaking)
+    if (on) document.getElementById('placeholder').style.opacity = '0';
+  }
+
+  // Ocultar placeholder cuando el iframe carga contenido
+  document.getElementById('vdo-frame').addEventListener('load', () => {
+    setTimeout(() => {
+      document.getElementById('placeholder').style.opacity = '0';
+    }, 1500);
+  });
+
+  // ── Socket.io: solo escuchar eventos de voz ──────────────────
+  const OBS_UID = 'w' + Math.random().toString(36).substr(2,8);
+  const socket  = io();
+
+  // Unirse como observador (no emitirá speaking)
+  socket.emit('join', {
+    roomId  : ROOM_ID,
+    userId  : OBS_UID,
+    name    : '__widget__',
+    streamId: ''
+  });
+
+  socket.on('room-state', users => {
+    const me = users.find(u => u.userId === TARGET_ID);
+    if (me) setName(me.name);
+  });
+
+  socket.on('user-joined', ({ userId, name }) => {
+    if (userId === TARGET_ID) setName(name);
+  });
+
+  socket.on('speaking', ({ userId }) => {
+    if (userId === TARGET_ID) setSpeaking(true);
+  });
+  socket.on('silent', ({ userId }) => {
+    if (userId === TARGET_ID) setSpeaking(false);
+  });
+  socket.on('user-left', ({ userId }) => {
+    if (userId === TARGET_ID) setSpeaking(false);
+  });
+</script>
+</body>
+</html>
